@@ -144,6 +144,28 @@ curl -s -X POST $BASE/v1/nodes/$NODE_ID/usage \
 curl -s -X POST $BASE/v1/resolve -H "Authorization: Bearer <client key token>"
 ```
 
+## Exit node egress through a SOCKS5 proxy
+
+`--mode proxy` terminates every flow and re-dials it, so the dial itself can be redirected.
+`--exit-proxy` (env `NODEAGENT_EXIT_PROXY`) sends the traffic the node carries for clients out
+through a SOCKS5 proxy — a local xray/3x-ui inbound, a commercial proxy, anything that speaks
+SOCKS5 — while the node's own connections to its transport providers keep going direct.
+
+```bash
+./universal-bypass-tool --exit-node --managed \
+    --control-url https://panel.example.com --node-token "$NODE_TOKEN" \
+    --mode proxy --exit-proxy socks5://127.0.0.1:10808
+```
+
+- TCP and UDP both leave through the proxy (UDP via SOCKS5 UDP ASSOCIATE), so calls exit from the
+  same address as everything else. The proxy has to accept UDP ASSOCIATE for that; an HTTP proxy
+  cannot, which is why only `socks5://` is accepted here.
+- A key with a WARP profile keeps using WARP: the per-key setting wins over the node-wide one.
+- `--mode raw` ignores the flag — it forwards packets in the kernel and has no dial to redirect —
+  and the node says so at startup rather than failing silently.
+- Nothing here changes the transport side: carrier connections still use proxy keys, if any, and
+  otherwise go direct.
+
 ## Scaling notes
 
 - The service is stateless besides Postgres, so run multiple replicas behind a load balancer.
@@ -155,7 +177,8 @@ curl -s -X POST $BASE/v1/resolve -H "Authorization: Bearer <client key token>"
   (`handleNodeUsage`) — the node itself chunks into multiple requests above that, so this only
   matters if you're changing the cap on both ends together.
 - How many keys one exit node can serve depends on its `--mode` (see the main README): `proxy` has
-  no per-node cap beyond what the box's own resources allow; `raw` reserves a disjoint port range
+  no per-node cap beyond what the box's own resources allow (TCP and UDP both forwarded, with UDP
+  capped at 512 concurrent flows per key); `raw` reserves a disjoint port range
   per key to avoid cross-talk on the one shared raw socket/IP, which caps a single raw-mode node at
   roughly 252 concurrent keys (`portRangeSize`/`portRangeMax` in `nodeagent/orchestrator.go`) —
   assign more nodes rather than expecting one raw-mode node to grow past that.

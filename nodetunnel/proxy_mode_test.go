@@ -112,3 +112,62 @@ func TestExitModeProxyRelaysRealTCP(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// TestExitModeProxyRelaysRealUDP is the UDP half of the test above: without the gvisor UDP
+// forwarder registered in setupExitNodeProxy, a client's datagram has no handler in the exit's
+// stack and is dropped, which is what made calls (and QUIC) fail in this mode.
+func TestExitModeProxyRelaysRealUDP(t *testing.T) {
+	ip := localNonLoopbackIP()
+	if ip == "" {
+		t.Skip("no non-loopback IPv4 address on this machine")
+	}
+
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(ip)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer pc.Close()
+
+	const want = "udp through proxy mode"
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if _, err := pc.WriteToUDP(buf[:n], from); err != nil {
+				return
+			}
+		}
+	}()
+
+	clientSide, exitSide := newPipePair()
+
+	exitTun := NewTCPTunnelMode(exitSide, true, ExitModeProxy)
+	defer exitTun.Close()
+
+	clientTun := NewTCPTunnel(clientSide, false)
+	defer clientTun.Close()
+
+	conn, err := clientTun.DialUDP(pc.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	if _, err := conn.Write([]byte(want)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got := make([]byte, len(want))
+	n, err := conn.Read(got)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(got[:n]) != want {
+		t.Errorf("got %q, want %q", got[:n], want)
+	}
+}

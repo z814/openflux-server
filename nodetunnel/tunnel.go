@@ -28,7 +28,7 @@ type ExitMode int
 const (
 	// ExitModeRaw's protocol-agnostic forwarding is also what let an unexpected ICMP packet crash gvisor's NAT code before InjectInbound started filtering non-TCP packets out.
 	ExitModeRaw ExitMode = iota
-	// ExitModeProxy terminates each TCP flow locally and re-dials, avoiding gvisor's NAT code entirely (so the ICMP crash class can't recur here); not yet the default since it only forwards TCP.
+	// ExitModeProxy terminates each TCP and UDP flow locally and re-dials it, avoiding gvisor's NAT code entirely (so the ICMP crash class can't recur here). It needs no raw socket and no root, which is what makes it the only mode an egress proxy can be plugged into.
 	ExitModeProxy
 )
 
@@ -52,7 +52,10 @@ func ParseExitMode(s string) (ExitMode, error) {
 }
 
 type TCPTunnel struct {
-	dialOut     func(ctx context.Context, network, addr string) (net.Conn, error)
+	dialOut func(ctx context.Context, network, addr string) (net.Conn, error)
+	// dialOutUDP is the UDP half of the same override: an egress proxy has to carry both, or
+	// calls work but leak the node's own address, which is exactly what the proxy was for.
+	dialOutUDP  func(ctx context.Context, network, addr string) (net.Conn, error)
 	gvisorStack *stack.Stack
 	tunnelEP    *TunnelLinkEndpoint
 	transport   transport.Transport
@@ -61,6 +64,7 @@ type TCPTunnel struct {
 	rawEP       *RawSocketEndpoint
 	startTime   time.Time
 	packetCount atomic.Uint64
+	udpFlows    atomic.Int32
 	stopStats   chan struct{}
 
 	// Per-packet logging is far too noisy across the hundreds of workers one node runs, so it
@@ -115,6 +119,12 @@ func (t *TCPTunnel) SetOutboundDialer(dial func(ctx context.Context, network, ad
 	t.dialOut = dial
 }
 
+// SetOutboundUDPDialer overrides where the exit's UDP flows leave from. Setting only the TCP
+// dialer leaves calls on the node's own address, so the two are meant to be set together.
+func (t *TCPTunnel) SetOutboundUDPDialer(dial func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	t.dialOutUDP = dial
+}
+
 func (t *TCPTunnel) dialExit(dest string) (net.Conn, error) {
 	if t.dialOut == nil {
 		return net.DialTimeout("tcp", dest, 10*time.Second)
@@ -122,6 +132,15 @@ func (t *TCPTunnel) dialExit(dest string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return t.dialOut(ctx, "tcp", dest)
+}
+
+func (t *TCPTunnel) dialExitUDP(dest string) (net.Conn, error) {
+	if t.dialOutUDP == nil {
+		return net.DialTimeout("udp", dest, 10*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return t.dialOutUDP(ctx, "udp", dest)
 }
 
 func (t *TCPTunnel) SetPacketTrace(on bool) {
@@ -233,6 +252,11 @@ func (t *TCPTunnel) setupExitNodeProxy(tunnelNIC tcpip.NICID) {
 
 	fwd := tcp.NewForwarder(t.gvisorStack, 0, 8192, t.handleExitTCP)
 	t.gvisorStack.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
+
+	// Without this every UDP packet a client sends (calls, QUIC, DNS over the tunnel) is
+	// dropped by gvisor for having no handler, which is what made this mode TCP-only.
+	udpFwd := udp.NewForwarder(t.gvisorStack, t.handleExitUDP)
+	t.gvisorStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 }
 
 // exitTCPMaxFlows caps proxy-mode flows, since a burst of destinations that accept a connection then go silent would otherwise accumulate goroutines/sockets without bound.
@@ -242,6 +266,14 @@ const exitTCPMaxFlows = 4096
 const exitTCPIdleTimeout = 5 * time.Minute
 
 var exitTCPSemaphore = make(chan struct{}, exitTCPMaxFlows)
+
+// exitUDPMaxFlows caps proxy-mode UDP flows. A call holds a handful, but a client scanning or
+// a QUIC-heavy page can open many at once, and each one owns a socket plus a goroutine.
+const exitUDPMaxFlows = 512
+
+// exitUDPIdleTimeout closes a silent UDP flow: UDP has no FIN, so without it a client that
+// disappears leaves its flow (and any egress-proxy association behind it) open forever.
+const exitUDPIdleTimeout = 2 * time.Minute
 
 func (t *TCPTunnel) handleExitTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
@@ -295,6 +327,56 @@ func (t *TCPTunnel) handleExitTCP(r *tcp.ForwarderRequest) {
 		local.Close()
 		remote.Close()
 	}()
+}
+
+// handleExitUDP mirrors handleExitTCP for datagrams: terminate the flow in gvisor, dial the
+// real destination (directly or through the egress proxy), then pump both ways until one side
+// goes quiet. Returning true means gvisor considers the packet handled and sends no ICMP.
+func (t *TCPTunnel) handleExitUDP(r *udp.ForwarderRequest) bool {
+	if t.udpFlows.Add(1) > exitUDPMaxFlows {
+		t.udpFlows.Add(-1)
+		utils.Debugf("[EXIT] proxy UDP flow rejected: too many concurrent flows (%d)", exitUDPMaxFlows)
+		return true
+	}
+
+	id := r.ID()
+	dest := net.JoinHostPort(id.LocalAddress.String(), fmt.Sprintf("%d", id.LocalPort))
+
+	var wq waiter.Queue
+	ep, tErr := r.CreateEndpoint(&wq)
+	if tErr != nil {
+		t.udpFlows.Add(-1)
+		utils.Debugf("[EXIT] proxy UDP CreateEndpoint %s: %v", dest, tErr)
+		return true
+	}
+	local := gonet.NewUDPConn(&wq, ep)
+
+	remote, err := t.dialExitUDP(dest)
+	if err != nil {
+		utils.Debugf("[EXIT] proxy UDP dial %s failed: %v", dest, err)
+		local.Close()
+		t.udpFlows.Add(-1)
+		return true
+	}
+
+	utils.SafeGo("exit.udp-flow", func() {
+		defer t.udpFlows.Add(-1)
+		defer local.Close()
+		defer remote.Close()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			idleCopy(remote, local, exitUDPIdleTimeout)
+		}()
+		go func() {
+			defer wg.Done()
+			idleCopy(local, remote, exitUDPIdleTimeout)
+		}()
+		wg.Wait()
+	})
+	return true
 }
 
 // idleCopy gives up if src.Read/dst.Write make no progress within idleTimeout, instead of blocking forever on a peer that's gone silent without closing.

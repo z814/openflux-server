@@ -37,6 +37,11 @@ type Config struct {
 	PortRangeSize    int
 	CaptchaSolveMode yandex.CaptchaSolveMode
 	AvitoCookies     string
+	// ExitProxy sends the traffic this node carries for clients out through a SOCKS5 proxy
+	// instead of the node's own address. It applies to the proxy (l4) exit mode only: raw mode
+	// forwards packets in the kernel and has no dial to redirect. Transport connections are
+	// unaffected - they keep using proxy keys, if any, and otherwise go direct.
+	ExitProxy *outbound.Upstream
 }
 
 const DefaultPortRangeSize = 96
@@ -618,10 +623,25 @@ func (o *Orchestrator) startRelayExitWorker(k RelayExitKey) (*relayExitWorker, e
 	}
 
 	tun := nodetunnel.NewTCPTunnelMode(relay, true, o.cfg.ExitMode)
+	o.applyEgressProxy(tun)
 	if portIdx >= 0 {
 		tun.SetPortRange(portStart, portEnd)
 	}
 	return &relayExitWorker{trans: relay, tun: tun, portIdx: portIdx}, nil
+}
+
+// applyEgressProxy points a proxy-mode tunnel's outbound dials at the configured SOCKS5 proxy,
+// TCP and UDP together. Raw mode is deliberately skipped: it forwards packets in the kernel and
+// never calls a dialer, so installing one there would look configured while changing nothing.
+func (o *Orchestrator) applyEgressProxy(tun *nodetunnel.TCPTunnel) {
+	if o.cfg.ExitProxy == nil {
+		return
+	}
+	if o.cfg.ExitMode != nodetunnel.ExitModeProxy {
+		return
+	}
+	tun.SetOutboundDialer(o.cfg.ExitProxy.DialContext)
+	tun.SetOutboundUDPDialer(o.cfg.ExitProxy.DialUDPContext)
 }
 
 func (o *Orchestrator) stopRelayExitWorker(w *relayExitWorker) {
@@ -849,6 +869,8 @@ func (o *Orchestrator) startWorker(k RemoteKey) (*worker, error) {
 			return nil, fmt.Errorf("key %s: warp: %w", k.ID, werr)
 		}
 		tun.SetOutboundDialer(wt.DialContext)
+	} else {
+		o.applyEgressProxy(tun)
 	}
 	if portIdx >= 0 {
 		tun.SetPortRange(portStart, portEnd)

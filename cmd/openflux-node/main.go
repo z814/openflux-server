@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"github.com/p1neappleXpress/OpenFlux/nodeagent"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/selfupdate"
 	"github.com/p1neappleXpress/OpenFlux/socks5"
 	"github.com/p1neappleXpress/OpenFlux/transport"
@@ -52,7 +53,8 @@ func main() {
 	managed := flag.Bool("managed", false, "Exit node only: fetch active keys from a controlplane instance instead of a single --url")
 	controlURL := flag.String("control-url", "", "Managed mode: base URL of the openflux-control service")
 	nodeToken := flag.String("node-token", "", "Managed mode: this node's bearer token from controlplane")
-	mode := flag.String("mode", "raw", "Exit node only: 'raw' (default, needs root; raw socket + gvisor NAT, forwards any IP protocol) or 'proxy' (no root, no raw socket; TCP only - see README)")
+	mode := flag.String("mode", "raw", "Exit node only: 'raw' (default, needs root; raw socket + gvisor NAT, forwards any IP protocol) or 'proxy' (no root, no raw socket; TCP+UDP - see README)")
+	exitProxy := flag.String("exit-proxy", os.Getenv("NODEAGENT_EXIT_PROXY"), "Exit node, proxy mode only: send the client's traffic out through this SOCKS5 proxy (socks5://[user:pass@]host:port) instead of this server's own address. Transport connections stay direct")
 	localIP := flag.String("local-ip", "", "Raw mode only: exit node egress IP, so the RST-drop iptables rule can be scoped with -s instead of host-wide")
 	portRangeSize := flag.Int("port-range-size", nodeagent.DefaultPortRangeSize, "Managed raw mode only: outbound ports reserved per concurrent key - lower fits more keys on this node, higher tolerates a single key opening more simultaneous connections at once (e.g. Telegram loading media) before new ones start failing")
 	codec := flag.String("codec", "legacy", "Wire codec for --transport volga/oneme/cupsonline/mailru: 'legacy' (default, per-packet LZ4 - unchanged) or 'batched' (coalesce bursts into one zstd-compressed message per transport send; both ends must agree - see README). Ignored for yandex/yandex_multistream, which auto-negotiate their own whole-batch zstd format with the peer - see README.")
@@ -106,6 +108,18 @@ func main() {
 		cfg.PortRangeSize = *portRangeSize
 		cfg.CaptchaSolveMode = parseCaptchaSolveMode(*captchaSolveMode)
 		cfg.AvitoCookies = avitoCookies()
+		if *exitProxy != "" {
+			up, perr := outbound.ParseUpstream(*exitProxy)
+			if perr != nil {
+				log.Fatalf("--exit-proxy: %v", perr)
+			}
+			cfg.ExitProxy = up
+			if exitMode != nodetunnel.ExitModeProxy {
+				log.Printf("! --exit-proxy %s is ignored: raw mode forwards packets in the kernel and has no dial to redirect - use --mode proxy", up.Addr())
+			} else {
+				log.Printf("Exit traffic (TCP+UDP) leaves through socks5 %s", up.Addr())
+			}
+		}
 		orch := nodeagent.NewOrchestrator(cfg)
 		if *autoUpdate {
 			if exe, err := os.Executable(); err == nil {
@@ -182,8 +196,21 @@ func main() {
 	exitMode = tun.ExitMode()
 
 	if *exitNode {
+		if *exitProxy != "" {
+			up, perr := outbound.ParseUpstream(*exitProxy)
+			if perr != nil {
+				log.Fatalf("--exit-proxy: %v", perr)
+			}
+			if exitMode == nodetunnel.ExitModeProxy {
+				tun.SetOutboundDialer(up.DialContext)
+				tun.SetOutboundUDPDialer(up.DialUDPContext)
+				log.Printf("Exit traffic (TCP+UDP) leaves through socks5 %s", up.Addr())
+			} else {
+				log.Printf("! --exit-proxy %s is ignored in raw mode - use --mode proxy", up.Addr())
+			}
+		}
 		if exitMode == nodetunnel.ExitModeProxy {
-			log.Printf("Running as EXIT NODE (proxy mode - no root, no raw socket, TCP only)")
+			log.Printf("Running as EXIT NODE (proxy mode - no root, no raw socket, TCP+UDP)")
 		} else {
 			log.Printf("Running as EXIT NODE (raw mode, needs root for raw socket)")
 			if *localIP != "" {

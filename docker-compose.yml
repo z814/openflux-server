@@ -2,16 +2,30 @@
 # the two ends never talk to each other directly; they meet on the transport
 # channel (the Yandex doc / the MAX call). Start only the end you need:
 #
-#   docker compose --profile client     up -d --build   # SOCKS5 on 127.0.0.1:1080
-#   docker compose --profile exit-node  up -d --build
+#   docker compose --profile client        up -d --build   # SOCKS5 on 127.0.0.1:1080
+#   docker compose --profile exit-node     up -d --build   # single --url, raw mode
+#   docker compose --profile managed-node  up -d --build   # keys from the controlplane
+#
+# The whole server can live in containers too — Postgres, controlplane and panel are in the
+# `panel` profile, so this one command brings up everything a deployment needs:
+#
+#   docker compose --profile panel --profile managed-node up -d --build
 #
 # Configure via .env (see .env.example) or inline env vars:
 #   DOC_URL=... MAX_TOKEN=... MAX_UID=... TRANSPORT=vyandex docker compose --profile client up -d
 #
+# For the panel profile .env needs DB_PASSWORD, TOKEN_PEPPER and ADMIN_TOKEN:
+#   DB_PASSWORD=$(openssl rand -hex 24)
+#   TOKEN_PEPPER=$(openssl rand -hex 32)   # never change it: it hashes every issued token
+#   ADMIN_TOKEN=$(openssl rand -hex 32)    # what you paste into the panel's login page
+#
 # Privileges, deliberately asymmetric:
-#   client     — none. It dials out like a browser and serves SOCKS5 locally.
-#   exit-node  — NET_RAW (raw sockets) + NET_ADMIN (the RST-drop rule), confined
-#                to this container's netns; the rule can never touch the host.
+#   client        — none. It dials out like a browser and serves SOCKS5 locally.
+#   exit-node     — NET_RAW (raw sockets) + NET_ADMIN (the RST-drop rule), confined
+#                   to this container's netns; the rule can never touch the host.
+#   managed-node  — none, because it runs MODE=proxy: no raw socket, no iptables.
+#                   That is why it can safely use host networking to reach a
+#                   SOCKS5 inbound on the host's loopback (see EXIT_PROXY below).
 
 services:
   client:
@@ -47,3 +61,101 @@ services:
     cap_add:
       - NET_RAW
       - NET_ADMIN
+
+  # Exit node fed by the controlplane panel, with the client's traffic leaving through a
+  # SOCKS5 proxy on the host (xray/3x-ui inbound) while transport connections stay direct.
+  #
+  # Host networking is what makes 127.0.0.1:10808 reachable without exposing the proxy to the
+  # LAN, and it is safe precisely because proxy mode installs no iptables rules: the RST-drop
+  # rule that would otherwise leak into the host netns only exists in raw mode.
+  managed-node:
+    build: .
+    image: openflux:local
+    restart: unless-stopped
+    profiles: [managed-node]
+    network_mode: host
+    environment:
+      ROLE: exit-node
+      MODE: proxy
+      MANAGED: "1"
+      CONTROL_URL: ${CONTROL_URL:-http://127.0.0.1:8080}
+      # Not required at `compose config` time: Compose interpolates every service in the file
+      # regardless of the selected profile, and this token only exists after the panel has been
+      # started once. The entrypoint refuses to start with MANAGED=1 and an empty token.
+      NODE_TOKEN: ${NODE_TOKEN:-}
+      TRANSPORT: ${TRANSPORT:-yandex}
+      URL: ${DOC_URL:-}
+      URLS: ${DOC_URLS:-}
+      MAX_TOKEN: ${MAX_TOKEN:-}
+      MAX_UID: ${MAX_UID:-}
+      # Any SOCKS5 listener will do; point it at the proxy the client's traffic should exit from.
+      EXIT_PROXY: ${EXIT_PROXY:-socks5://127.0.0.1:10808}
+      PORT_RANGE_SIZE: ${PORT_RANGE_SIZE:-96}
+      CAPTCHA_SOLVE_MODE: ${CAPTCHA_SOLVE_MODE:-off}
+      # Self-update replaces the binary inside the container, which a recreate then throws away.
+      NODEAGENT_AUTOUPDATE: "0"
+      DEBUG: ${DEBUG:-0}
+
+  # ---------------------------------------------------------------------------------------
+  # The whole server in containers: Postgres + controlplane + panel. Start them together with
+  # the node using both profiles:
+  #
+  #   docker compose --profile panel --profile managed-node up -d --build
+  #
+  # Required in .env: DB_PASSWORD, TOKEN_PEPPER, ADMIN_TOKEN (see the header of this file).
+  # ---------------------------------------------------------------------------------------
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: [panel]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: openflux
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: openflux
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # The controlplane runs migrations the moment it starts, so waiting for "ready" here is
+    # what keeps the first boot from racing an uninitialised database.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openflux -d openflux"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  controlplane:
+    build: ./controlplane
+    image: openflux-control:local
+    profiles: [panel]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CONTROLPLANE_DATABASE_URL: postgres://openflux:${DB_PASSWORD:?set DB_PASSWORD in .env}@postgres:5432/openflux?sslmode=disable
+      # Changing this invalidates every issued key and node token - keep it once set.
+      CONTROLPLANE_TOKEN_PEPPER: ${TOKEN_PEPPER:?set TOKEN_PEPPER in .env}
+      CONTROLPLANE_ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      # How clients reach this service, used for deep links; the internal bind is :8080.
+      CONTROLPLANE_PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:3000}
+    ports:
+      # Loopback only: the panel reaches it over the compose network, and a host-network node
+      # reaches it at 127.0.0.1:8080. Nothing here needs to be exposed to the LAN.
+      - "127.0.0.1:8080:8080"
+
+  panel:
+    build: ./controlplane/web
+    image: openflux-web:local
+    profiles: [panel]
+    restart: unless-stopped
+    depends_on: [controlplane]
+    environment:
+      CONTROLPLANE_UPSTREAM: http://controlplane:8080
+      CONTROLPLANE_WEB_HOST: 0.0.0.0
+      CONTROLPLANE_WEB_PORT: "3000"
+    ports:
+      - "3000:3000"
+
+volumes:
+  # Keys, nodes and traffic counters live here; without a named volume a recreate loses them.
+  pgdata:

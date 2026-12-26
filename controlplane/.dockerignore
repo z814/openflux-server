@@ -1,0 +1,2 @@
+# The panel (SvelteKit) has its own image and build context - only Go sources belong here.
+web/
