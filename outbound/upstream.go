@@ -14,23 +14,91 @@ import (
 )
 
 const (
+	socks5Version        = 0x05
+	socksNoAuth          = 0x00
+	socksCmdConnect      = 0x01
 	socksCmdUDPAssociate = 0x03
+	socksAtypIPv4        = 0x01
+	socksAtypDomain      = 0x03
+	socksAtypIPv6        = 0x04
 	socksAuthUserPass    = 0x02
 	socksUserPassVersion = 0x01
+
+	socksReplySuccess             = 0x00
+	socksReplyGeneralFailure      = 0x01
+	socksReplyHostUnreachable     = 0x04
+	socksReplyConnRefused         = 0x05
+	socksReplyTTLExpired          = 0x06
+	socksReplyCommandNotSupported = 0x07
+	socksReplyAddrNotSupported    = 0x08
 )
+
+var socksReplyText = map[byte]string{
+	socksReplyGeneralFailure:      "general SOCKS server failure",
+	socksReplyHostUnreachable:     "host unreachable",
+	socksReplyConnRefused:         "connection refused",
+	socksReplyTTLExpired:          "TTL expired",
+	socksReplyCommandNotSupported: "command not supported",
+	socksReplyAddrNotSupported:    "address type not supported",
+}
+
+func encodeSocksAddress(host string, port int) []byte {
+	var out []byte
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			out = append(append([]byte{socksAtypIPv4}, v4...), 0, 0)
+			out[len(out)-2], out[len(out)-1] = byte(port>>8), byte(port)
+			return out
+		}
+		out = append(append([]byte{socksAtypIPv6}, ip.To16()...), 0, 0)
+		out[len(out)-2], out[len(out)-1] = byte(port>>8), byte(port)
+		return out
+	}
+	if len(host) > 255 {
+		host = host[:255]
+	}
+	out = append([]byte{socksAtypDomain, byte(len(host))}, []byte(host)...)
+	return append(out, byte(port>>8), byte(port))
+}
+
+func decodeSocksAddress(r io.Reader, atyp byte) (string, error) {
+	switch atyp {
+	case socksAtypIPv4:
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return "", err
+		}
+		return net.IP(buf).String(), nil
+	case socksAtypIPv6:
+		buf := make([]byte, 16)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return "", err
+		}
+		return net.IP(buf).String(), nil
+	case socksAtypDomain:
+		n := make([]byte, 1)
+		if _, err := io.ReadFull(r, n); err != nil {
+			return "", err
+		}
+		buf := make([]byte, n[0])
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return "", err
+		}
+		return string(buf), nil
+	default:
+		return "", fmt.Errorf("unknown SOCKS address type %d", atyp)
+	}
+}
 
 // Upstream is a SOCKS5 proxy that the exit node sends its client-facing egress through.
 //
-// This is the opposite direction from the proxy keys in sidecar.go: those wrap the node's
-// connections *to the transport provider* (Yandex, Mail.ru, MTS) so they leave from a
-// different address. An Upstream wraps the connections the exit makes *to the real
-// destination* on behalf of the client, so the client's traffic leaves from the proxy's
-// address while the transport keeps talking to its provider directly.
+// An Upstream wraps the connections the exit makes *to the real destination* on behalf of
+// the client, so the client's traffic leaves from the proxy's address while the transport
+// keeps talking to its provider directly (the node's own carrier links stay untouched).
 //
-// Both directions are needed for the same deployment: a node behind a blocked or
-// uninteresting address keeps its carrier links working, while the traffic it carries for
-// clients goes out through an operator-controlled proxy (typically a local xray/3x-ui
-// inbound with UDP enabled).
+// Typical deployment: a node on a home or datacenter address that carrier links work from,
+// while the traffic it carries for clients goes out through an operator-controlled proxy
+// (typically a local xray/3x-ui inbound with UDP enabled).
 type Upstream struct {
 	addr     string
 	username string

@@ -28,9 +28,9 @@ esac
 # Keep in step with the switch in cmd/openflux-node/main.go: an unknown name there is a fatal
 # error at startup, and failing here just makes the message arrive before the transport starts.
 case "$transport" in
-  yandex|boards|volga|oneme|cupsonline|mailru|mts|telemost|yandex_multistream) ;;
+  yandex|boards|volga|oneme|cupsonline|mailru|mts|telemost|yandex_multistream|ktalk|dion) ;;
   *)
-    echo "TRANSPORT must be one of yandex, boards, volga, oneme, cupsonline, mailru, mts, telemost, yandex_multistream (got '$transport')" >&2
+    echo "TRANSPORT must be one of yandex, boards, volga, oneme, cupsonline, mailru, mts, telemost, yandex_multistream, ktalk, dion (got '$transport')" >&2
     exit 2
     ;;
 esac

@@ -274,22 +274,39 @@ func (t *Transport) writerLoop() {
 		select {
 		case <-t.done:
 			return
+		default:
+		}
+
+		if sess := t.session.Load(); sess != nil && sess.sessionUID.Load() != nil {
+			t.stashMu.Lock()
+			for len(t.stash) > 0 && len(batch) < t.batchCount && size < t.batchBytes {
+				p := t.stash[0]
+				t.stash[0] = nil
+				t.stash = t.stash[1:]
+				t.stashLen -= len(p)
+				add(p)
+			}
+			t.stashMu.Unlock()
+			if len(batch) > 0 {
+				if !t.sendBatch(sess, batch, size) {
+					t.stashMu.Lock()
+					t.stash = append(append([][]byte(nil), batch...), t.stash...)
+					t.stashLen += size - 2*len(batch)
+					t.stashMu.Unlock()
+				}
+				reset()
+				continue
+			}
+		}
+
+		select {
+		case <-t.done:
+			return
 		case p := <-t.out:
 			add(p)
 		case <-t.stashReady:
+			continue
 		}
-
-		t.stashMu.Lock()
-		taken := 0
-		for taken < len(t.stash) && len(batch) < t.batchCount && size < t.batchBytes {
-			add(t.stash[taken])
-			t.stashLen -= len(t.stash[taken])
-			taken++
-		}
-		if taken > 0 {
-			t.stash = append([][]byte(nil), t.stash[taken:]...)
-		}
-		t.stashMu.Unlock()
 
 	drain:
 		for len(batch) < t.batchCount && size < t.batchBytes {
@@ -328,7 +345,6 @@ func (t *Transport) writerLoop() {
 			continue
 		}
 		t.flush(batch, size)
-		t.recordFlush(len(batch), size)
 		reset()
 	}
 }
@@ -364,10 +380,15 @@ func (t *Transport) recordFlush(packets, size int) {
 
 func (t *Transport) flush(batch [][]byte, size int) {
 	s := t.session.Load()
-	if s == nil || s.Conn == nil {
+	t.stashMu.Lock()
+	backlog := len(t.stash) > 0
+	t.stashMu.Unlock()
+	if backlog || s == nil || s.Conn == nil || s.sessionUID.Load() == nil || !t.sendBatch(s, batch, size) {
 		t.stashPackets(batch, size)
-		return
 	}
+}
+
+func (t *Transport) sendBatch(s *mtsSession, batch [][]byte, size int) bool {
 	frame := transport.EncodeBatch(batch)
 	if t.tracePackets.Load() {
 		utils.Debugf("[MTS-FRAME] %d bytes packets=%d | frame=%s pkt0=%s",
@@ -375,11 +396,13 @@ func (t *Transport) flush(batch [][]byte, size int) {
 	}
 	if err := t.sendCursor(s, frame); err != nil {
 		utils.Debugf("[MTS] cursor send: %v", err)
-		t.stashPackets(batch, size)
-		t.ForceReconnect()
-		return
+		t.session.CompareAndSwap(s, nil)
+		s.Conn.Close()
+		return false
 	}
 	t.RecordSend(size)
+	t.recordFlush(len(batch), size)
+	return true
 }
 
 func (t *Transport) stashPackets(batch [][]byte, size int) {
@@ -431,6 +454,12 @@ func randomGuestName() string {
 // broken frontend.
 var accessDeniedRe = regexp.MustCompile(`Нет доступа к доске|access to the board`)
 
+// errBoardGuestDenied is the final answer of a board that no longer takes guests: the owner closed
+// it or the share link expired. No retry opens it, and with dozens of such boards behind the shared
+// connect gate every retry starves the sessions that could still come up, which a user sees as a
+// tunnel that carries traffic one way.
+var errBoardGuestDenied = errors.New("the board refuses guest access; its owner has to open it for guests or the link has expired")
+
 func jsStringField(html, name string) string {
 	re := regexp.MustCompile(name + `\s*:\s*"([^"]*)"`)
 	m := re.FindStringSubmatch(html)
@@ -459,6 +488,7 @@ func (t *Transport) fetchGuestSession(boardUID string) (mtsInfo, error) {
 			DialContext:           transport.DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: mtsHTTPTimeout,
+			ForceAttemptHTTP2:     true,
 		},
 	}
 
@@ -476,6 +506,10 @@ func (t *Transport) fetchGuestSession(boardUID string) (mtsInfo, error) {
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// A deleted board answers 404 and never comes back under this link.
+		return mtsInfo{}, fmt.Errorf("%w: board page status 404", errBoardGuestDenied)
+	}
 	if resp.StatusCode != 200 {
 		return mtsInfo{}, fmt.Errorf("board page status %d", resp.StatusCode)
 	}
@@ -505,7 +539,7 @@ func (t *Transport) fetchGuestSession(boardUID string) (mtsInfo, error) {
 	}
 	if info.token == "" || info.clientUID == "" || info.signature == "" {
 		if accessDeniedRe.MatchString(html) {
-			return mtsInfo{}, fmt.Errorf("the board refuses guest access; its owner has to open it for guests or the link has expired")
+			return mtsInfo{}, errBoardGuestDenied
 		}
 		return mtsInfo{}, fmt.Errorf("guest identity missing from page (token=%d clientUID=%d signature=%d)",
 			len(info.token), len(info.clientUID), len(info.signature))
@@ -604,9 +638,15 @@ func (t *Transport) connectLoop(boardUID string) {
 			return
 		}
 		info, err := t.fetchGuestSession(boardUID)
+		permanent := errors.Is(err, errBoardGuestDenied)
 		established := false
+		// A closed board fails every check, and one line per attempt buries the sessions that
+		// do work; the first tries and then every tenth say the same thing.
+		quiet := permanent && attempt >= 2 && attempt%10 != 0
 		if err != nil {
-			utils.Debugf("[MTS] attempt %d: guest fetch failed: %v", attempt+1, err)
+			if !quiet {
+				utils.Debugf("[MTS] attempt %d: guest fetch failed: %v", attempt+1, err)
+			}
 		} else {
 			utils.Debugf("[MTS] attempt %d: guest clientUID=%s pod=%q reserve=%q",
 				attempt+1, shortStr(info.clientUID, 8), info.pod, info.reservePod)
@@ -615,13 +655,19 @@ func (t *Transport) connectLoop(boardUID string) {
 		t.SetConnected(false)
 		if established {
 			t.RecordReconnect()
+			attempt = 0
 		}
 
 		delay := reconnectBackoff(attempt)
+		if permanent {
+			delay = guestDeniedBackoff(attempt)
+		}
 		cause := "connection closed"
 		if err != nil {
 			cause = strings.ReplaceAll(err.Error(), "\n", " ")
-			utils.Debugf("[MTS] attempt %d failed: %v", attempt+1, err)
+			if !quiet {
+				utils.Debugf("[MTS] attempt %d failed: %v", attempt+1, err)
+			}
 		}
 		t.EmitEvent(transport.EventRetrying, fmt.Sprintf("%d|%d|%s|%s", attempt+1, int(delay.Seconds()), "mts_error", cause))
 
@@ -649,6 +695,25 @@ func (t *Transport) connectLoop(boardUID string) {
 			attempt = mtsMaxAttempt
 		}
 	}
+}
+
+// guestDeniedBackoff waits minutes, not seconds. A closed board is only cured by its owner
+// reopening it, and a key that retries every five seconds keeps the shared connect gate busy with
+// work that cannot succeed - which delays the carriers that could.
+func guestDeniedBackoff(n int) time.Duration {
+	if n < 1 {
+		n = 1
+	}
+	shift := n - 1
+	if shift > 5 {
+		shift = 5
+	}
+	d := 30 * time.Second << uint(shift)
+	if d > 15*time.Minute {
+		d = 15 * time.Minute
+	}
+	d += time.Duration(mrand.Int63n(int64(d/8) + 1))
+	return d
 }
 
 func reconnectBackoff(n int) time.Duration {
@@ -748,7 +813,13 @@ func (t *Transport) dialAndServe(attempt int, info mtsInfo, base, alias string) 
 
 	sess := &mtsSession{Info: info, Conn: conn}
 	t.session.Store(sess)
-	defer t.session.Store(nil)
+	defer conn.Close()
+	defer t.session.CompareAndSwap(sess, nil)
+	select {
+	case <-t.done:
+		return false, nil
+	default:
+	}
 
 	if err := t.handshake(sess); err != nil {
 		conn.Close()
@@ -807,7 +878,6 @@ func (t *Transport) handshake(sess *mtsSession) error {
 	if err != nil {
 		return fmt.Errorf("init response: %w", err)
 	}
-	sess.sessionUID.Store(&sessionUID)
 	utils.Debugf("[MTS] session established: %s", shortStr(sessionUID, 8))
 
 	if err := sess.sendJSON(map[string]interface{}{"type": "deskRequest", "desc_uid": sess.Info.boardUID}); err != nil {
@@ -821,6 +891,7 @@ func (t *Transport) handshake(sess *mtsSession) error {
 	}
 
 	_ = conn.SetReadDeadline(time.Time{})
+	sess.sessionUID.Store(&sessionUID)
 	return nil
 }
 
@@ -909,7 +980,7 @@ func (t *Transport) pingLoop(sess *mtsSession, stop chan struct{}) {
 		case <-tick.C:
 			if err := sess.sendJSON(map[string]interface{}{"type": "pingRequest"}); err != nil {
 				utils.Debugf("[MTS] ping failed, forcing reconnect: %v", err)
-				t.ForceReconnect()
+				sess.Conn.Close()
 				return
 			}
 		}
