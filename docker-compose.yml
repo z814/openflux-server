@@ -1,6 +1,7 @@
 # OpenFlux local runner. One image, two mutually independent services —
 # the two ends never talk to each other directly; they meet on the transport
-# channel (the Yandex doc / the MAX call). Start only the end you need:
+# channel (for example a DION event or a Mail.ru public document). Start only
+# the end you need:
 #
 #   docker compose --profile client        up -d --build   # SOCKS5 on 127.0.0.1:1080
 #   docker compose --profile exit-node     up -d --build   # single --url, raw mode
@@ -12,7 +13,7 @@
 #   docker compose --profile panel --profile managed-node up -d --build
 #
 # Configure via .env (see .env.example) or inline env vars:
-#   DOC_URL=... MAX_TOKEN=... MAX_UID=... TRANSPORT=vyandex docker compose --profile client up -d
+#   DOC_URL=... TRANSPORT=dion docker compose --profile client up -d
 #
 # For the panel profile .env needs DB_PASSWORD, TOKEN_PEPPER and ADMIN_TOKEN:
 #   DB_PASSWORD=$(openssl rand -hex 24)
@@ -35,10 +36,8 @@ services:
     profiles: [client]
     environment:
       ROLE: client
-      TRANSPORT: ${TRANSPORT:-yandex}
+      TRANSPORT: ${TRANSPORT:-dion}
       URL: ${DOC_URL:-}
-      MAX_TOKEN: ${MAX_TOKEN:-}
-      MAX_UID: ${MAX_UID:-}
       SOCKS5_LISTEN: ${SOCKS5_LISTEN:-:1080}
       DEBUG: ${DEBUG:-0}
     # No auth on the SOCKS5 server — keep it bound to the host loopback only.
@@ -52,10 +51,8 @@ services:
     profiles: [exit-node]
     environment:
       ROLE: exit-node
-      TRANSPORT: ${TRANSPORT:-yandex}
+      TRANSPORT: ${TRANSPORT:-dion}
       URL: ${DOC_URL:-}
-      MAX_TOKEN: ${MAX_TOKEN:-}
-      MAX_UID: ${MAX_UID:-}
       LOCAL_IP: ${EXIT_LOCAL_IP:-}
       DEBUG: ${DEBUG:-0}
     cap_add:
@@ -83,15 +80,11 @@ services:
       # regardless of the selected profile, and this token only exists after the panel has been
       # started once. The entrypoint refuses to start with MANAGED=1 and an empty token.
       NODE_TOKEN: ${NODE_TOKEN:-}
-      TRANSPORT: ${TRANSPORT:-yandex}
+      TRANSPORT: ${TRANSPORT:-dion}
       URL: ${DOC_URL:-}
-      URLS: ${DOC_URLS:-}
-      MAX_TOKEN: ${MAX_TOKEN:-}
-      MAX_UID: ${MAX_UID:-}
       # Any SOCKS5 listener will do; point it at the proxy the client's traffic should exit from.
       EXIT_PROXY: ${EXIT_PROXY:-socks5://127.0.0.1:10808}
       PORT_RANGE_SIZE: ${PORT_RANGE_SIZE:-96}
-      CAPTCHA_SOLVE_MODE: ${CAPTCHA_SOLVE_MODE:-off}
       # Self-update replaces the binary inside the container, which a recreate then throws away.
       NODEAGENT_AUTOUPDATE: "0"
       DEBUG: ${DEBUG:-0}

@@ -13,7 +13,7 @@
 set -eu
 
 role="${ROLE:-client}"
-transport="${TRANSPORT:-yandex}"
+transport="${TRANSPORT:-dion}"
 listen="${SOCKS5_LISTEN:-:1080}"
 mode="${MODE:-raw}"
 
@@ -28,9 +28,9 @@ esac
 # Keep in step with the switch in cmd/openflux-node/main.go: an unknown name there is a fatal
 # error at startup, and failing here just makes the message arrive before the transport starts.
 case "$transport" in
-  yandex|boards|volga|oneme|cupsonline|mailru|mts|telemost|yandex_multistream|ktalk|dion) ;;
+  dion|ktalk|telemost|mailru|cupsonline|mts|avito|bitrix|bitrix-call|pruffme|ok|script) ;;
   *)
-    echo "TRANSPORT must be one of yandex, boards, volga, oneme, cupsonline, mailru, mts, telemost, yandex_multistream, ktalk, dion (got '$transport')" >&2
+    echo "TRANSPORT must be one of dion, ktalk, telemost, mailru, cupsonline, mts, avito, bitrix, bitrix-call, pruffme, ok, script (got '$transport')" >&2
     exit 2
     ;;
 esac
@@ -52,15 +52,6 @@ fi
 if [ -n "${URL:-}" ]; then
   set -- "$@" --url "$URL"
 fi
-if [ -n "${URLS:-}" ]; then
-  set -- "$@" --urls "$URLS"
-fi
-if [ -n "${MAX_TOKEN:-}" ]; then
-  set -- "$@" --maxToken "$MAX_TOKEN"
-fi
-if [ -n "${MAX_UID:-}" ]; then
-  set -- "$@" --maxUid "$MAX_UID"
-fi
 if [ -n "${LOCAL_IP:-}" ]; then
   # Optional: pin the egress IP (alias IP) so the RST drop could be scoped
   # with `-s <ip>` too; inside a dedicated container netns it's usually
@@ -78,9 +69,6 @@ if [ "$role" = exit-node ]; then
   fi
   if [ -n "${PORT_RANGE_SIZE:-}" ]; then
     set -- "$@" --port-range-size "$PORT_RANGE_SIZE"
-  fi
-  if [ -n "${CAPTCHA_SOLVE_MODE:-}" ]; then
-    set -- "$@" --captcha-solve-mode "$CAPTCHA_SOLVE_MODE"
   fi
 
   case "${MANAGED:-0}" in
